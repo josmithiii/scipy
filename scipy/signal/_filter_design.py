@@ -802,11 +802,11 @@ def _invfreqz_gn(H, n_zeros, n_poles, W, b, a, maxiter, tol, stable):
     """Damped Gauss-Newton minimization of the response error
     ``sum(W * |H - B/A|**2)`` over the full unit circle, starting from
     (b, a).  Each step is halved until it does not increase the error
-    and, if `stable`, leaves all poles inside the unit circle (the start
-    must then be stable).  Stops when the relative change of both
-    coefficient vectors is below tol, when no step along the
-    Gauss-Newton direction is acceptable, or after maxiter steps.
-    Returns (b, a, converged)."""
+    and, if `stable`, keeps all poles within the stability radius
+    defined below (the start must then be stable).  Stops when the
+    relative change of both coefficient vectors is below tol, when no
+    step along the Gauss-Newton direction is acceptable, or after
+    maxiter steps.  Returns (b, a, converged)."""
     N = len(H)
     n_fft = 2 * (N - 1)
     w = np.linspace(0, pi, N)
@@ -821,8 +821,20 @@ def _invfreqz_gn(H, n_zeros, n_poles, W, b, a, maxiter, tol, stable):
             _, H_model = freqz(b, a, worN=w)
             return H_model, np.sum(W_full * np.abs(H - H_model)**2)
 
+    if stable:
+        # Stability is defined relative to the grid: a pole closer to the
+        # unit circle than 1/n_fft has a time constant longer than the
+        # n_fft samples the grid represents, and a resonance narrower
+        # than the grid spacing, so the samples of H cannot justify it.
+        # Poles of the starting filter that are already closer than that
+        # are allowed to stay where they are (a filter recovered exactly
+        # by the earlier stages is not degraded), but not to move
+        # closer.
+        max_radius = max(1 - 1 / n_fft,
+                         np.max(np.abs(np.roots(a)), initial=0.0))
+
     def is_stable(a):
-        return np.all(np.abs(np.roots(a)) < 1)
+        return np.all(np.abs(np.roots(a)) <= max_radius)
 
     H_model, J = response_and_error(b, a)
     for _ in range(maxiter):
@@ -931,7 +943,8 @@ def invfreqz(H, n_zeros, n_poles, *, U=None, w=None, fs=2*pi, maxiter=0,
         magnitude response but alters the phase.  With
         ``method='gauss-newton'`` the reflection is applied to the
         Steiglitz-McBride result, and the Gauss-Newton iterations are
-        then confined to stable filters.  Default is False.
+        then confined to filters whose poles stay a grid-dependent
+        distance inside the unit circle (see Notes).  Default is False.
 
     Returns
     -------
@@ -981,7 +994,9 @@ def invfreqz(H, n_zeros, n_poles, *, U=None, w=None, fs=2*pi, maxiter=0,
     necessarily the global one.  The Gauss-Newton stage converges more
     slowly than the Steiglitz-McBride stage, typically needing about
     twice as many iterations, so a larger `maxiter` (100 or more) is
-    advisable.
+    advisable.  Most of the reduction in error is typically obtained in
+    the first few Gauss-Newton iterations, the remaining ones mainly
+    refining the coefficients to `tol`.
 
     Because the correlations are computed by FFT, `H` must be sampled
     uniformly from dc to Nyquist inclusive -- this is what `freqz`
@@ -1009,9 +1024,14 @@ def invfreqz(H, n_zeros, n_poles, *, U=None, w=None, fs=2*pi, maxiter=0,
     Pass ``stabilize=True`` to obtain a stable filter with the same
     magnitude response, or convert `H` to minimum phase first.  With
     ``method='gauss-newton'`` and ``stabilize=True``, each Gauss-Newton
-    step is also halved until all poles remain inside the unit circle,
-    giving the best stable fit reachable from the stabilized
-    Steiglitz-McBride result.
+    step is also halved until all poles lie within radius
+    ``1 - 1/n_fft`` of the origin, where ``n_fft = 2*(len(H) - 1)`` is
+    the FFT length implied by the frequency grid.  A pole closer to the
+    unit circle than that has a time constant longer than ``n_fft``
+    samples and a resonance narrower than the grid spacing, which the
+    samples of `H` cannot resolve.  Poles of the stabilized
+    Steiglitz-McBride result that are already closer may stay where
+    they are, but not move closer.
 
     .. versionadded:: 2.0.0
 

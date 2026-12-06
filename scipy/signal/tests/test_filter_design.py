@@ -5420,6 +5420,57 @@ class TestInvfreqz:
                           match="Gauss-Newton.*did not converge.*maxiter=25 "):
             invfreqz(H, 2, 2, maxiter=25, method='gauss-newton')
 
+    def test_gauss_newton_stability_radius(self):
+        # With stabilize=True the Gauss-Newton search keeps all poles
+        # within radius 1 - 1/n_fft: a sharper resonance is narrower
+        # than the grid spacing.  Here the unconstrained Gauss-Newton fit
+        # is unstable, and the constrained one stops at that radius while
+        # still improving on the stabilized Steiglitz-McBride result.
+        poles = [0.99 * np.exp(0.55j), 0.95 * np.exp(0.55j)]
+        a_true = np.poly(poles + [np.conj(p) for p in poles]).real
+        w, H = self._response(np.asarray([-0.2, 0.5, -1.3]), a_true, 33)
+        max_radius = 1 - 1 / 64
+        b_sm, a_sm = invfreqz(H, 2, 2, maxiter=100, stabilize=True)
+        b_free, a_free = invfreqz(H, 2, 2, maxiter=100,
+                                  method='gauss-newton')
+        b_gn, a_gn = invfreqz(H, 2, 2, maxiter=100, method='gauss-newton',
+                              stabilize=True)
+        assert np.max(np.abs(np.roots(a_sm))) < max_radius
+        assert np.max(np.abs(np.roots(a_free))) > 1
+        radius = np.max(np.abs(np.roots(a_gn)))
+        assert max_radius - 1e-6 < radius <= max_radius + 1e-12
+        assert (self._response_error(b_gn, a_gn, w, H)
+                < self._response_error(b_sm, a_sm, w, H))
+
+    def test_gauss_newton_stability_radius_start_beyond(self):
+        # A pole of the stabilized Steiglitz-McBride result that is
+        # already closer to the unit circle than 1/n_fft may stay where
+        # it is, but not move closer.
+        max_radius = 1 - 1 / 64
+
+        # Gauss-Newton would move it outward: no step is acceptable, and
+        # the Steiglitz-McBride result is returned unchanged.
+        b_true, a_true = zpk2tf(
+            [0.5, -0.6], [0.99 * np.exp(0.9j), 0.99 * np.exp(-0.9j),
+                          0.9 * np.exp(2.0j), 0.9 * np.exp(-2.0j)], 1.0)
+        _, H = self._response(b_true, a_true, 33)
+        b_sm, a_sm = invfreqz(H, 2, 2, maxiter=100, stabilize=True)
+        b_gn, a_gn = invfreqz(H, 2, 2, maxiter=100, method='gauss-newton',
+                              stabilize=True)
+        assert np.max(np.abs(np.roots(a_sm))) > max_radius
+        xp_assert_equal(b_gn, b_sm)
+        xp_assert_equal(a_gn, a_sm)
+
+        # A sharp but stable filter fit at its own order is still
+        # recovered exactly.
+        b_true = np.asarray([1.0, 0.3, 0.1])
+        a_true = np.poly([0.998 * np.exp(0.8j), 0.998 * np.exp(-0.8j)]).real
+        _, H = self._response(b_true, a_true, 33)
+        b, a = invfreqz(H, 2, 2, maxiter=10, method='gauss-newton',
+                        stabilize=True)
+        xp_assert_close(b, b_true, atol=1e-9)
+        xp_assert_close(a, a_true, atol=1e-9)
+
     def test_stabilize(self):
         # Max-phase target: pole outside the unit circle.
         a_unstable = np.real(np.poly([1.3, -0.4]))
