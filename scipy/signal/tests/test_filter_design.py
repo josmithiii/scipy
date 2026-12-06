@@ -5421,32 +5421,34 @@ class TestInvfreqz:
             invfreqz(H, 2, 2, maxiter=25, method='gauss-newton')
 
     def test_gauss_newton_stability_radius(self):
-        # With stabilize=True the Gauss-Newton search keeps all poles
-        # within radius 1 - 1/n_fft: a sharper resonance is narrower
-        # than the grid spacing.  Here the unconstrained Gauss-Newton fit
-        # is unstable, and the constrained one stops at that radius while
-        # still improving on the stabilized Steiglitz-McBride result.
-        poles = [0.99 * np.exp(0.55j), 0.95 * np.exp(0.55j)]
+        # With stabilize=True the Gauss-Newton search keeps all poles at
+        # least half the grid spacing inside the unit circle: a sharper
+        # resonance is narrower than the grid spacing.  Here the
+        # unconstrained Gauss-Newton fit goes beyond that radius, and the
+        # constrained one stops at it while still improving on the
+        # stabilized Steiglitz-McBride result.
+        poles = [0.959 * np.exp(1.04j), 0.66 * np.exp(2.31j)]
         a_true = np.poly(poles + [np.conj(p) for p in poles]).real
-        w, H = self._response(np.asarray([-0.2, 0.5, -1.3]), a_true, 33)
-        max_radius = 1 - 1 / 64
-        b_sm, a_sm = invfreqz(H, 2, 2, maxiter=100, stabilize=True)
-        b_free, a_free = invfreqz(H, 2, 2, maxiter=100,
+        w, H = self._response(np.asarray([-1.2, 1.5, -1.1]), a_true, 33)
+        max_radius = 1 - (np.pi / 32) / 2
+        b_sm, a_sm = invfreqz(H, 2, 3, maxiter=300, stabilize=True)
+        b_free, a_free = invfreqz(H, 2, 3, maxiter=300,
                                   method='gauss-newton')
-        b_gn, a_gn = invfreqz(H, 2, 2, maxiter=100, method='gauss-newton',
+        b_gn, a_gn = invfreqz(H, 2, 3, maxiter=300, method='gauss-newton',
                               stabilize=True)
-        assert np.max(np.abs(np.roots(a_sm))) < max_radius
-        assert np.max(np.abs(np.roots(a_free))) > 1
+        assert np.max(np.abs(np.roots(a_sm))) < max_radius - 0.05
+        assert np.max(np.abs(np.roots(a_free))) > max_radius + 0.005
         radius = np.max(np.abs(np.roots(a_gn)))
         assert max_radius - 1e-6 < radius <= max_radius + 1e-12
         assert (self._response_error(b_gn, a_gn, w, H)
-                < self._response_error(b_sm, a_sm, w, H))
+                < 0.7 * self._response_error(b_sm, a_sm, w, H))
 
     def test_gauss_newton_stability_radius_start_beyond(self):
         # A pole of the stabilized Steiglitz-McBride result that is
-        # already closer to the unit circle than 1/n_fft may stay where
-        # it is, but not move closer.
-        max_radius = 1 - 1 / 64
+        # already closer to the unit circle than half the grid spacing
+        # (the grid is too coarse for that filter) may stay where it is,
+        # but not move closer.
+        max_radius = 1 - (np.pi / 32) / 2
 
         # Gauss-Newton would move it outward: no step is acceptable, and
         # the Steiglitz-McBride result is returned unchanged.

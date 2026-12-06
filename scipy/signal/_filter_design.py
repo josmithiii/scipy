@@ -822,15 +822,15 @@ def _invfreqz_gn(H, n_zeros, n_poles, W, b, a, maxiter, tol, stable):
             return H_model, np.sum(W_full * np.abs(H - H_model)**2)
 
     if stable:
-        # Stability is defined relative to the grid: a pole closer to the
-        # unit circle than 1/n_fft has a time constant longer than the
-        # n_fft samples the grid represents, and a resonance narrower
-        # than the grid spacing, so the samples of H cannot justify it.
-        # Poles of the starting filter that are already closer than that
-        # are allowed to stay where they are (a filter recovered exactly
-        # by the earlier stages is not degraded), but not to move
-        # closer.
-        max_radius = max(1 - 1 / n_fft,
+        # Stability is defined relative to the grid: a pole at radius r
+        # near the unit circle has a resonance of 3 dB width about
+        # 2*(1 - r), so one closer to the circle than half the grid
+        # spacing is narrower than the grid can resolve.  A starting
+        # filter with a pole already closer than that means the grid is
+        # too coarse for it, an ill-posed request; such a pole is
+        # allowed to stay where it is, but not to move closer.
+        grid_spacing = pi / (N - 1)
+        max_radius = max(1 - grid_spacing / 2,
                          np.max(np.abs(np.roots(a)), initial=0.0))
 
     def is_stable(a):
@@ -1024,14 +1024,15 @@ def invfreqz(H, n_zeros, n_poles, *, U=None, w=None, fs=2*pi, maxiter=0,
     Pass ``stabilize=True`` to obtain a stable filter with the same
     magnitude response, or convert `H` to minimum phase first.  With
     ``method='gauss-newton'`` and ``stabilize=True``, each Gauss-Newton
-    step is also halved until all poles lie within radius
-    ``1 - 1/n_fft`` of the origin, where ``n_fft = 2*(len(H) - 1)`` is
-    the FFT length implied by the frequency grid.  A pole closer to the
-    unit circle than that has a time constant longer than ``n_fft``
-    samples and a resonance narrower than the grid spacing, which the
-    samples of `H` cannot resolve.  Poles of the stabilized
-    Steiglitz-McBride result that are already closer may stay where
-    they are, but not move closer.
+    step is also halved until all poles lie at least half the grid
+    spacing inside the unit circle, i.e., within radius
+    ``1 - pi/(2*(len(H) - 1))`` of the origin.  A pole at radius
+    :math:`r` near the unit circle has a resonance of 3 dB width about
+    :math:`2(1 - r)` radians/sample, so one closer to the circle than
+    that is narrower than the grid spacing, which the samples of `H`
+    cannot resolve.  Poles of the stabilized Steiglitz-McBride result
+    that are already closer (the grid is then too coarse for that
+    filter) may stay where they are, but not move closer.
 
     .. versionadded:: 2.0.0
 
