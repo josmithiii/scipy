@@ -702,6 +702,32 @@ def freqz_zpk(z, p, k, worN=512, whole=False, fs=2*pi):
     return w, h
 
 
+def _invfreqz_normal_matrix(H, n_zeros, n_poles, W):
+    """Block Toeplitz normal-equation matrix of the least-squares problem
+    whose regressors are the delays 0..n_zeros of an input with power
+    spectrum W and the delays 1..n_poles of the output of H driven by
+    that input, on the uniform [0, pi] inclusive frequency grid.
+    Returns (R, r_yu, r_yy): the matrix and the input-output and output
+    correlation functions it was built from."""
+    n_fft = 2 * (len(H) - 1)
+    # Correlation functions of the weighted filter input u and output
+    # y = h * u, as inverse real FFTs of the half spectra.
+    r_uu = sp_fft.irfft(W, n_fft)  # input autocorrelation
+    r_yu = sp_fft.irfft(H * W, n_fft)  # input-output cross-correlation
+    r_yy = sp_fft.irfft(np.abs(H)**2 * W, n_fft)  # output autocorrelation
+
+    # Blocks coupling the numerator and denominator.  The
+    # autocorrelations are even, so their Toeplitz blocks are symmetric;
+    # for n_poles == 0 the denominator blocks are empty and the system
+    # reduces to the FIR least-squares fit.
+    R_uu = linalg.toeplitz(r_uu[:n_zeros + 1])
+    R_yy = linalg.toeplitz(r_yy[:n_poles])
+    R_yu = linalg.toeplitz(np.roll(r_yu, 1)[:n_zeros + 1],
+                           r_yu[n_fft - n_poles:][::-1])
+    R = np.block([[R_uu, R_yu], [R_yu.T, R_yy]])
+    return R, r_yu, r_yy
+
+
 def _invfreqz_eqnerr(H, n_zeros, n_poles, W):
     """FFT-based equation-error filter design on the uniform [0, pi]
     inclusive frequency grid.  H holds len(H) samples of the desired
@@ -712,22 +738,7 @@ def _invfreqz_eqnerr(H, n_zeros, n_poles, W):
     Reference: J. O. Smith, Introduction to Digital Filters, "FFT-Based
     Equation-Error Method".
     """
-    n_fft = 2 * (len(H) - 1)
-    # Correlation functions of the weighted filter input u and output
-    # y = h * u, as inverse real FFTs of the half spectra.
-    r_uu = sp_fft.irfft(W, n_fft)  # input autocorrelation
-    r_yu = sp_fft.irfft(H * W, n_fft)  # input-output cross-correlation
-    r_yy = sp_fft.irfft(np.abs(H)**2 * W, n_fft)  # output autocorrelation
-
-    # Block normal equations coupling the numerator and denominator.  The
-    # autocorrelations are even, so their Toeplitz blocks are symmetric;
-    # for n_poles == 0 the denominator blocks are empty and the system
-    # reduces to the FIR least-squares fit.
-    R_uu = linalg.toeplitz(r_uu[:n_zeros + 1])
-    R_yy = linalg.toeplitz(r_yy[:n_poles])
-    R_yu = linalg.toeplitz(np.roll(r_yu, 1)[:n_zeros + 1],
-                           r_yu[n_fft - n_poles:][::-1])
-    R = np.block([[R_uu, R_yu], [R_yu.T, R_yy]])
+    R, r_yu, r_yy = _invfreqz_normal_matrix(H, n_zeros, n_poles, W)
     rhs = np.concatenate([r_yu[:n_zeros + 1], r_yy[1:n_poles + 1]])
 
     # lstsq (SVD): the block system is singular or ill-conditioned when
@@ -787,8 +798,74 @@ def _invfreqz_smb(H, n_zeros, n_poles, W, maxiter, tol):
     return b, a, False
 
 
+def _invfreqz_gn(H, n_zeros, n_poles, W, b, a, maxiter, tol, stable):
+    """Damped Gauss-Newton minimization of the response error
+    ``sum(W * |H - B/A|**2)`` over the full unit circle, starting from
+    (b, a).  Each step is halved until it does not increase the error
+    and, if `stable`, leaves all poles inside the unit circle (the start
+    must then be stable).  Stops when the relative change of both
+    coefficient vectors is below tol, when no step along the
+    Gauss-Newton direction is acceptable, or after maxiter steps.
+    Returns (b, a, converged)."""
+    N = len(H)
+    n_fft = 2 * (N - 1)
+    w = np.linspace(0, pi, N)
+    # The sum over the full circle counts interior bins of the half grid
+    # twice (as the inverse real FFTs below do implicitly).
+    W_full = 2.0 * W
+    W_full[[0, -1]] = W[[0, -1]]
+
+    def response_and_error(b, a):
+        # A pole on a grid frequency gives inf/nan: such a step is rejected.
+        with np.errstate(divide='ignore', invalid='ignore'):
+            _, H_model = freqz(b, a, worN=w)
+            return H_model, np.sum(W_full * np.abs(H - H_model)**2)
+
+    def is_stable(a):
+        return np.all(np.abs(np.roots(a)) < 1)
+
+    H_model, J = response_and_error(b, a)
+    for _ in range(maxiter):
+        # With x = (b, -a[1:]), the derivative of the response error
+        # E = H - B/A with respect to x is minus the equation-error
+        # regressors with the model response B/A in place of H, divided
+        # by A.  So the Gauss-Newton matrix is the equation-error normal
+        # matrix for (B/A, W/|A|**2), and its right-hand side follows
+        # from the correlations of those regressors with E.
+        _, Ai = freqz(1.0, a, worN=w)
+        R, _, _ = _invfreqz_normal_matrix(H_model, n_zeros, n_poles,
+                                          W * np.abs(Ai)**2)
+        G = W * np.conj(Ai) * (H - H_model)
+        rhs = np.concatenate([
+            sp_fft.irfft(G, n_fft)[:n_zeros + 1],
+            sp_fft.irfft(np.conj(H_model) * G, n_fft)[1:n_poles + 1]])
+        dx, *_ = linalg.lstsq(R, rhs)
+
+        step = 1.0
+        for _ in range(30):
+            b_new = b + step * dx[:n_zeros + 1]
+            a_new = np.concatenate([[1.0], a[1:] - step * dx[n_zeros + 1:]])
+            if not stable or is_stable(a_new):
+                H_new, J_new = response_and_error(b_new, a_new)
+                if J_new <= J:
+                    break
+            step *= 0.5
+        else:
+            # No acceptable step: (b, a) cannot be improved along the
+            # Gauss-Newton direction (within the stable region, if
+            # `stable`).
+            return b, a, True
+        db = np.linalg.norm(b_new - b)
+        da = np.linalg.norm(a_new - a)
+        b, a, H_model, J = b_new, a_new, H_new, J_new
+        if (da <= tol * np.linalg.norm(a)
+                and db <= tol * np.linalg.norm(b)):
+            return b, a, True
+    return b, a, False
+
+
 def invfreqz(H, n_zeros, n_poles, *, U=None, w=None, fs=2*pi, maxiter=0,
-             tol=1e-8, stabilize=False):
+             tol=1e-8, method='steiglitz-mcbride', stabilize=False):
     r"""
     Design a digital filter from its frequency response (inverse of freqz).
 
@@ -798,7 +875,8 @@ def invfreqz(H, n_zeros, n_poles, *, U=None, w=None, fs=2*pi, maxiter=0,
     from dc to the Nyquist frequency inclusive.  The direct method
     (``maxiter=0``) minimizes the *equation error* via FFT-derived normal
     equations; ``maxiter > 0`` refines the fit toward the *output error*
-    solution with Steiglitz-McBride iterations.
+    solution with Steiglitz-McBride iterations, optionally followed by
+    Gauss-Newton iterations that minimize the output error itself.
 
     Parameters
     ----------
@@ -830,17 +908,30 @@ def invfreqz(H, n_zeros, n_poles, *, U=None, w=None, fs=2*pi, maxiter=0,
         interpret `w`.  Defaults to 2*pi radians/sample, so `w` is in
         radians/sample.
     maxiter : int, optional
-        Maximum number of Steiglitz-McBride refinement iterations
-        following the initial equation-error design.  The default 0
-        performs the direct equation-error design only.
+        Maximum number of refinement iterations following the initial
+        equation-error design (for ``method='gauss-newton'``, of each of
+        its two stages).  The default 0 performs the direct
+        equation-error design only.
     tol : float, optional
-        Stopping tolerance for the iterative method: iteration stops
+        Stopping tolerance for the iterative methods: iteration stops
         when the norms of the change of both `b` and `a` fall below
         `tol` times the respective coefficient norms.
+    method : {'steiglitz-mcbride', 'gauss-newton'}, optional
+        The refinement performed when ``maxiter > 0`` (see Notes):
+
+        - ``'steiglitz-mcbride'`` (default): Steiglitz-McBride
+          iterations.
+        - ``'gauss-newton'``: Steiglitz-McBride iterations, followed by
+          damped Gauss-Newton iterations that minimize the response
+          error itself, starting from the Steiglitz-McBride result.
+
     stabilize : bool, optional
         If True, poles of the result lying outside the unit circle are
         reflected to their conjugate reciprocals, which preserves the
-        magnitude response but alters the phase.  Default is False.
+        magnitude response but alters the phase.  With
+        ``method='gauss-newton'`` the reflection is applied to the
+        Steiglitz-McBride result, and the Gauss-Newton iterations are
+        then confined to stable filters.  Default is False.
 
     Returns
     -------
@@ -853,9 +944,8 @@ def invfreqz(H, n_zeros, n_poles, *, U=None, w=None, fs=2*pi, maxiter=0,
     Warns
     -----
     UserWarning
-        If ``maxiter > 0`` and the Steiglitz-McBride iteration does not
-        reach `tol` within `maxiter` iterations (the last iterate is
-        returned).
+        If ``maxiter > 0`` and the iteration does not reach `tol` within
+        `maxiter` iterations (the last iterate is returned).
 
     See Also
     --------
@@ -882,6 +972,17 @@ def invfreqz(H, n_zeros, n_poles, *, U=None, w=None, fs=2*pi, maxiter=0,
     error itself; the two coincide when `H` is exactly realizable at the
     requested orders.
 
+    With ``method='gauss-newton'``, the Steiglitz-McBride result is
+    refined by damped Gauss-Newton iterations [4]_ that minimize the sum
+    of squares of the response error :math:`H - B/A` (times `U`)
+    directly.  Each step is halved until it does not increase that
+    error, so the result is never a worse fit than the Steiglitz-McBride
+    result it starts from.  It is a local minimum of the error, and not
+    necessarily the global one.  The Gauss-Newton stage converges more
+    slowly than the Steiglitz-McBride stage, typically needing about
+    twice as many iterations, so a larger `maxiter` (100 or more) is
+    advisable.
+
     Because the correlations are computed by FFT, `H` must be sampled
     uniformly from dc to Nyquist inclusive -- this is what `freqz`
     returns for ``worN=n, include_nyquist=True``.  This differs from
@@ -906,7 +1007,11 @@ def invfreqz(H, n_zeros, n_poles, *, U=None, w=None, fs=2*pi, maxiter=0,
     A least-squares fit may place poles outside the unit circle,
     exactly matching an unstable (or maximum-phase) target response.
     Pass ``stabilize=True`` to obtain a stable filter with the same
-    magnitude response, or convert `H` to minimum phase first.
+    magnitude response, or convert `H` to minimum phase first.  With
+    ``method='gauss-newton'`` and ``stabilize=True``, each Gauss-Newton
+    step is also halved until all poles remain inside the unit circle,
+    giving the best stable fit reachable from the stabilized
+    Steiglitz-McBride result.
 
     .. versionadded:: 2.0.0
 
@@ -921,6 +1026,9 @@ def invfreqz(H, n_zeros, n_poles, *, U=None, w=None, fs=2*pi, maxiter=0,
            Control, vol. AC-10, pp. 461-464, 1965.
     .. [3] E. C. Levy, "Complex-curve fitting", IRE Trans. Automatic
            Control, vol. AC-4, pp. 37-43, 1959.
+    .. [4] J. E. Dennis, Jr. and R. B. Schnabel, "Numerical Methods for
+           Unconstrained Optimization and Nonlinear Equations",
+           Prentice-Hall, 1983.
 
     Examples
     --------
@@ -944,6 +1052,14 @@ def invfreqz(H, n_zeros, n_poles, *, U=None, w=None, fs=2*pi, maxiter=0,
     >>> np.linalg.norm(H - H2i) < np.linalg.norm(H - H2)
     True
 
+    Minimize the response error itself with Gauss-Newton iterations:
+
+    >>> b2g, a2g = signal.invfreqz(H, 2, 2, maxiter=30,
+    ...                            method='gauss-newton')
+    >>> _, H2g = signal.freqz(b2g, a2g, worN=65, include_nyquist=True)
+    >>> np.linalg.norm(H - H2g) < np.linalg.norm(H - H2i)
+    True
+
     """
     H = np.atleast_1d(np.asarray(H))
     n_zeros = operator.index(n_zeros)
@@ -957,6 +1073,9 @@ def invfreqz(H, n_zeros, n_poles, *, U=None, w=None, fs=2*pi, maxiter=0,
         raise ValueError("maxiter must be non-negative")
     if not tol > 0:
         raise ValueError("tol must be positive")
+    if method not in ('steiglitz-mcbride', 'gauss-newton'):
+        raise ValueError("method must be 'steiglitz-mcbride' or "
+                         f"'gauss-newton', got {method!r}")
     N = len(H)
     if N < max(n_zeros + n_poles + 1, 2):
         raise ValueError(
@@ -1007,11 +1126,21 @@ def invfreqz(H, n_zeros, n_poles, *, U=None, w=None, fs=2*pi, maxiter=0,
     if maxiter == 0:
         b, a = _invfreqz_eqnerr(H, n_zeros, n_poles, W)
     else:
+        name = "Steiglitz-McBride"
         b, a, converged = _invfreqz_smb(H, n_zeros, n_poles, W, maxiter,
                                         tol)
+        if method == 'gauss-newton':
+            name = "Gauss-Newton"
+            if stabilize:
+                # Start the stability-constrained search from a stable
+                # filter with the same magnitude response.
+                a, gain = _reflect_unstable_poles(a)
+                b = b / gain
+            b, a, converged = _invfreqz_gn(H, n_zeros, n_poles, W, b, a,
+                                           maxiter, tol, stable=stabilize)
         if not converged:
             warnings.warn(
-                "invfreqz: Steiglitz-McBride iteration did not converge "
+                f"invfreqz: {name} iteration did not converge "
                 f"to tol={tol} within maxiter={maxiter} iterations; "
                 "returning the last iterate", stacklevel=2)
     b = b * scale

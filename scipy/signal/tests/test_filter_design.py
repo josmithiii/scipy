@@ -32,6 +32,7 @@ from scipy.signal import (argrelextrema, BadCoefficients, bessel, besselap, bili
 from scipy.signal._filter_design import (_cplxreal, _cplxpair, _norm_factor,
                                         _bessel_poly, _bessel_zeros)
 from scipy.signal._filter_design import _logspace
+from scipy.optimize import least_squares
 from scipy.signal import _polyutils as _pu
 from scipy.signal._polyutils import _sort_cmplx
 
@@ -5207,9 +5208,19 @@ class TestInvfreqz:
         _, H = freqz(b, a, worN=w, fs=fs)
         return w, H
 
+    def _response_error(self, b, a, w, H, U=None):
+        # Sum of squares of the (weighted) response error over the full
+        # unit circle: interior bins of the half grid count twice.
+        e = np.abs(H - freqz(b, a, worN=w)[1])**2
+        if U is not None:
+            e = e * np.abs(U)**2
+        e[1:-1] *= 2
+        return np.sum(e)
+
     _allpass_a = np.poly([0.8 * np.exp(0.7j), 0.8 * np.exp(-0.7j),
                           0.6 * np.exp(2.1j), 0.6 * np.exp(-2.1j)]).real
 
+    @pytest.mark.parametrize("method", ['steiglitz-mcbride', 'gauss-newton'])
     @pytest.mark.parametrize("maxiter", [0, 10])
     @pytest.mark.parametrize("b_true, a_true, n_zeros, n_poles", [
         pytest.param(*butter(3, 0.25), 3, 3, id="butter"),
@@ -5219,12 +5230,13 @@ class TestInvfreqz:
                      id="all-pole"),
         pytest.param(_allpass_a[::-1], _allpass_a, 4, 4, id="allpass"),
     ])
-    def test_exact_recovery(self, b_true, a_true, n_zeros, n_poles, maxiter):
+    def test_exact_recovery(self, b_true, a_true, n_zeros, n_poles, maxiter,
+                            method):
         # A filter fit at its own order is recovered to near machine
         # precision. The direct design (maxiter=0) is already exact, so
-        # Steiglitz-McBride refinement converges at once without warning.
+        # either refinement converges at once without warning.
         _, H = self._response(b_true, a_true, 129)
-        b, a = invfreqz(H, n_zeros, n_poles, maxiter=maxiter)
+        b, a = invfreqz(H, n_zeros, n_poles, maxiter=maxiter, method=method)
         xp_assert_close(b, b_true, atol=1e-10)
         xp_assert_close(a, a_true, atol=1e-10)
 
@@ -5237,10 +5249,11 @@ class TestInvfreqz:
         b, a = invfreqz(scale * H, 3, 3)
         xp_assert_close(b, scale * b_true, rtol=1e-8)
         xp_assert_close(a, a_true, atol=1e-8)
-        b, a = invfreqz(scale * H, 2, 2, maxiter=30)
-        b1, a1 = invfreqz(H, 2, 2, maxiter=30)
-        xp_assert_close(b / scale, b1, rtol=1e-6)
-        xp_assert_close(a, a1, rtol=1e-6)
+        for method in ['steiglitz-mcbride', 'gauss-newton']:
+            b, a = invfreqz(scale * H, 2, 2, maxiter=100, method=method)
+            b1, a1 = invfreqz(H, 2, 2, maxiter=100, method=method)
+            xp_assert_close(b / scale, b1, rtol=1e-6)
+            xp_assert_close(a, a1, rtol=1e-6)
 
     def test_uniform_weighting_default(self):
         b_true, a_true = butter(3, 0.25)
@@ -5300,6 +5313,77 @@ class TestInvfreqz:
         with pytest.warns(UserWarning, match="did not converge.*maxiter=1 "):
             b1, a1 = invfreqz(H, 2, 2, maxiter=1)
         assert not np.allclose(a1, a0)
+
+    @pytest.mark.parametrize("weighted", [False, True])
+    def test_gauss_newton_minimizes_response_error(self, weighted):
+        # For a reduced-order model the Steiglitz-McBride result is not
+        # the least-squares fit of the response error; the Gauss-Newton
+        # result is, as an independent nonlinear least-squares solve
+        # started from the Steiglitz-McBride result confirms.
+        w, H = self._response(*cheby1(4, 1, 0.35), 129)
+        U = np.linspace(0.3, 2.0, 129) if weighted else None
+        b_sm, a_sm = invfreqz(H, 2, 2, U=U, maxiter=200, tol=1e-10)
+        b_gn, a_gn = invfreqz(H, 2, 2, U=U, maxiter=200, tol=1e-10,
+                              method='gauss-newton')
+        J_sm = self._response_error(b_sm, a_sm, w, H, U)
+        J_gn = self._response_error(b_gn, a_gn, w, H, U)
+        assert J_gn < 0.99 * J_sm
+
+        weight = np.full(129, 2.0)
+        weight[[0, -1]] = 1.0
+        if weighted:
+            weight = weight * U**2
+
+        def residual(x):
+            _, H_fit = freqz(x[:3], np.concatenate([[1.0], x[3:]]), worN=w)
+            e = np.sqrt(weight) * (H - H_fit)
+            return np.concatenate([e.real, e.imag])
+
+        ref = least_squares(residual, np.concatenate([b_sm, a_sm[1:]]),
+                            xtol=1e-15, ftol=1e-15, gtol=1e-15)
+        xp_assert_close(b_gn, ref.x[:3], atol=1e-6)
+        xp_assert_close(a_gn[1:], ref.x[3:], atol=1e-6)
+
+    @pytest.mark.parametrize("stabilize", [False, True])
+    @pytest.mark.parametrize("b_true, a_true, n_zeros, n_poles", [
+        pytest.param(*cheby1(6, 1, 0.35), 3, 3, id="cheby1"),
+        pytest.param(*butter(5, 0.3), 1, 2, id="butter"),
+        # Maximum-phase target: the unconstrained fit is unstable.
+        pytest.param(np.asarray([1.0, 0.2, 0.5]),
+                     np.poly([1.4, 1.2 * np.exp(1j), 1.2 * np.exp(-1j),
+                              -0.5]).real, 2, 3, id="max-phase"),
+    ])
+    def test_gauss_newton_never_worse(self, b_true, a_true, n_zeros, n_poles,
+                                      stabilize):
+        # A Gauss-Newton step is accepted only if it does not increase
+        # the response error, and with stabilize=True only if it keeps
+        # the poles inside the unit circle: the result is never a worse
+        # fit than the Steiglitz-McBride result with the same `stabilize`.
+        w, H = self._response(b_true, a_true, 129)
+        b_sm, a_sm = invfreqz(H, n_zeros, n_poles, maxiter=200,
+                              stabilize=stabilize)
+        b_gn, a_gn = invfreqz(H, n_zeros, n_poles, maxiter=200,
+                              stabilize=stabilize, method='gauss-newton')
+        J_sm = self._response_error(b_sm, a_sm, w, H)
+        J_gn = self._response_error(b_gn, a_gn, w, H)
+        assert J_gn < J_sm
+        if stabilize:
+            assert np.all(np.abs(np.roots(a_gn)) < 1)
+
+    def test_gauss_newton_fir(self):
+        # With no poles the response error is linear in b, so the direct
+        # design is already its least-squares fit: nothing to refine.
+        _, H = self._response(*butter(3, 0.25), 65)
+        b0, a0 = invfreqz(H, 8, 0)
+        b1, a1 = invfreqz(H, 8, 0, maxiter=5, method='gauss-newton')
+        xp_assert_close(b1, b0, atol=1e-12)
+        xp_assert_close(a1, np.asarray([1.0]))
+
+    def test_gauss_newton_nonconvergence_warns(self):
+        _, H = self._response(*cheby1(4, 1, 0.35), 129)
+        with pytest.warns(UserWarning,
+                          match="Gauss-Newton.*did not converge.*maxiter=1 "):
+            invfreqz(H, 2, 2, maxiter=1, method='gauss-newton')
 
     def test_stabilize(self):
         # Max-phase target: pole outside the unit circle.
@@ -5391,6 +5475,8 @@ class TestInvfreqz:
             invfreqz(H, 3, 3, maxiter=-1)
         with pytest.raises(ValueError, match="tol"):
             invfreqz(H, 3, 3, tol=0.0)
+        with pytest.raises(ValueError, match="method must be"):
+            invfreqz(H, 3, 3, method='newton')
         with pytest.raises(ValueError, match="too short"):
             invfreqz(H[:5], 3, 3)
         with pytest.raises(ValueError, match="finite"):
