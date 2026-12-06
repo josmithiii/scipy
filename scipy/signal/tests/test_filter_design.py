@@ -5379,11 +5379,46 @@ class TestInvfreqz:
         xp_assert_close(b1, b0, atol=1e-12)
         xp_assert_close(a1, np.asarray([1.0]))
 
-    def test_gauss_newton_nonconvergence_warns(self):
+    # Reduced-order fits on a 129-point grid at the default tol: the
+    # response-error sum of squares each method converges to.  The
+    # trailing comments give the iterations taken by the
+    # Steiglitz-McBride stage and by the Gauss-Newton stage.
+    @pytest.mark.parametrize(
+        "b_true, a_true, n_zeros, n_poles, J_sm_ref, J_gn_ref", [
+            pytest.param(*cheby1(4, 1, 0.35), 2, 2,
+                         11.736683782, 11.483008543, id="cheby1-4"),  # 14, 48
+            pytest.param(*cheby1(6, 1, 0.35), 3, 3,
+                         9.809717584, 9.497757047, id="cheby1-6"),  # 15, 66
+            pytest.param(*butter(5, 0.3), 1, 2,
+                         17.303704975, 17.115042389, id="butter-5"),  # 17, 88
+            pytest.param(*cheby2(6, 40, 0.4), 2, 4,
+                         0.544404691, 0.541628902, id="cheby2-6"),  # 13, 27
+            pytest.param(*ellip(5, 1, 40, 0.3), 3, 3,
+                         3.927326711, 3.672747986, id="ellip-5"),  # 17, 50
+        ])
+    def test_gauss_newton_reference_fits(self, b_true, a_true, n_zeros,
+                                         n_poles, J_sm_ref, J_gn_ref):
+        w, H = self._response(b_true, a_true, 129)
+        # 25 iterations suffice for Steiglitz-McBride (13 to 17 are
+        # needed), while the Gauss-Newton stage needs 27 to 88: hence the
+        # docstring's advice to allow a `maxiter` of 100 or more.
+        b_sm, a_sm = invfreqz(H, n_zeros, n_poles, maxiter=25)
+        b_gn, a_gn = invfreqz(H, n_zeros, n_poles, maxiter=200,
+                              method='gauss-newton')
+        J_sm = self._response_error(b_sm, a_sm, w, H)
+        J_gn = self._response_error(b_gn, a_gn, w, H)
+        assert J_sm == pytest.approx(J_sm_ref, rel=1e-6)
+        assert J_gn == pytest.approx(J_gn_ref, rel=1e-6)
+
+    def test_gauss_newton_needs_more_iterations(self):
+        # The Gauss-Newton stage converges more slowly than the
+        # Steiglitz-McBride stage (here 48 iterations against 14), so a
+        # `maxiter` that suffices for the latter does not for the former.
         _, H = self._response(*cheby1(4, 1, 0.35), 129)
+        invfreqz(H, 2, 2, maxiter=25)
         with pytest.warns(UserWarning,
-                          match="Gauss-Newton.*did not converge.*maxiter=1 "):
-            invfreqz(H, 2, 2, maxiter=1, method='gauss-newton')
+                          match="Gauss-Newton.*did not converge.*maxiter=25 "):
+            invfreqz(H, 2, 2, maxiter=25, method='gauss-newton')
 
     def test_stabilize(self):
         # Max-phase target: pole outside the unit circle.
