@@ -838,6 +838,11 @@ def _invfreqz_gn(H, n_zeros, n_poles, W, b, a, maxiter, tol, stable):
         return np.all(np.abs(np.roots(a)) <= max_radius)
 
     H_model, J = response_and_error(b, a)
+    if np.isnan(J):
+        # B and A vanish together at a grid frequency, so no step can be
+        # compared with the start: report non-convergence.  (An infinite
+        # J is fine: any finite trial is accepted.)
+        return b, a, False
     for _ in range(maxiter):
         # With x = (b, -a[1:]), the derivative of the response error
         # E = H - B/A with respect to x is minus the equation-error
@@ -871,6 +876,10 @@ def _invfreqz_gn(H, n_zeros, n_poles, W, b, a, maxiter, tol, stable):
         db = np.linalg.norm(b_new - b)
         da = np.linalg.norm(a_new - a)
         b, a, H_model, J = b_new, a_new, H_new, J_new
+        # The test is on the accepted (possibly halved) step, not the full
+        # Gauss-Newton step: near the minimum J changes only by rounding
+        # error, so trial steps fail ``J_new <= J`` at random and are
+        # halved, while the full step can stay well above tol.
         if (da <= tol * np.linalg.norm(a)
                 and db <= tol * np.linalg.norm(b)):
             return b, a, True

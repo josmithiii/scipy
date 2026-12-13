@@ -31,7 +31,7 @@ from scipy.signal import (argrelextrema, BadCoefficients, bessel, besselap, bili
                           lp2bs_zpk)
 from scipy.signal._filter_design import (_cplxreal, _cplxpair, _norm_factor,
                                         _bessel_poly, _bessel_zeros)
-from scipy.signal._filter_design import _logspace
+from scipy.signal._filter_design import _logspace, _invfreqz_gn
 from scipy.optimize import least_squares
 from scipy.signal import _polyutils as _pu
 from scipy.signal._polyutils import _sort_cmplx
@@ -5499,6 +5499,18 @@ class TestInvfreqz:
                         stabilize=True)
         xp_assert_close(b, b_true, atol=1e-9)
         xp_assert_close(a, a_true, atol=1e-9)
+
+    def test_gauss_newton_nan_start_not_converged(self):
+        # A start whose response error is nan (B and A vanishing together
+        # on the grid; simulated here by a nan coefficient) cannot be
+        # refined, and must not be reported as converged.
+        _, H = self._response(*butter(2, 0.25), 33)
+        b0 = np.asarray([np.nan, 0.0, 0.0])
+        a0 = np.asarray([1.0, -0.5, 0.25])
+        b, a, converged = _invfreqz_gn(H, 2, 2, np.ones(33), b0, a0,
+                                       maxiter=10, tol=1e-8, stable=False)
+        assert not converged
+        assert b is b0 and a is a0
 
     def test_stabilize(self):
         # Max-phase target: pole outside the unit circle.
